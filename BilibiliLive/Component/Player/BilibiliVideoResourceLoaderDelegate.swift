@@ -25,6 +25,7 @@ class BilibiliVideoResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
         let info: VideoPlayURLInfo.DashInfo.DashMediaInfo
         let url: String
         let duration: Int
+        let isVideo: Bool
     }
 
     private var audioPlaylist = ""
@@ -56,7 +57,21 @@ class BilibiliVideoResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
     /// 首选视频流的声明带宽（bps），access log 的 indicatedBitrate 尚未就绪时作健康检测兜底
     private(set) var primaryVideoBandwidth = 0
     /// 最近一次生成媒体播放列表时实际选用的分片 host
-    private(set) var currentSegmentHost: String?
+    private var recordedSegmentHost: String?
+    var currentSegmentHost: String? {
+        diagLock.lock()
+        defer { diagLock.unlock() }
+        return recordedSegmentHost
+    }
+
+    private func recordVideoHost(_ url: String) {
+        diagLock.lock()
+        defer { diagLock.unlock() }
+        recordedSegmentHost = URLComponents(string: url)?.host
+    }
+    var directHostForRecovery: String? {
+        currentSegmentHost ?? preferredHost ?? cdnCandidates.first.flatMap { URLComponents(string: $0)?.host }
+    }
     /// 实际传输模式（内部执行模式，非用户设置）。默认 .direct 保持原行为。
     private(set) var transportMode: MediaTransportMode = .direct
     /// 播放器实际生效的传输模式：代理启动失败时播放列表已回退直连 URI，
@@ -179,7 +194,7 @@ class BilibiliVideoResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
 
         """
         masterPlaylist.append(content)
-        videoInfo.append(PlaybackInfo(info: info, url: url, duration: duration))
+        videoInfo.append(PlaybackInfo(info: info, url: url, duration: duration, isVideo: true))
     }
 
     private func collectCDNCandidates(from video: VideoPlayURLInfo.DashInfo.DashMediaInfo?) {
@@ -214,7 +229,7 @@ class BilibiliVideoResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
               var offset = Int(offsetStr),
               let sidxResult = sidxResult
         else {
-            currentSegmentHost = URLComponents(string: info.url)?.host
+            if info.isVideo { recordVideoHost(info.url) }
             return """
             #EXTM3U
             #EXT-X-VERSION:7
@@ -232,7 +247,7 @@ class BilibiliVideoResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
         // 首选 CDN 挂掉时 segment 会整体切到探测成功的备用 URL
         let segment = sidxResult.sidx
         let segmentURL = sidxResult.url
-        currentSegmentHost = URLComponents(string: segmentURL)?.host
+        if info.isVideo { recordVideoHost(segmentURL) }
         // sidx 索引字节作为跨 CDN 等价性验证的信任锚点：它是播放前已从探测
         // 成功的 URL 取回的原始字节，后续各 CDN 的同区间样本必须与之逐字节一致。
         // 锚点设置与媒体请求并发进行，先到的下载请求可能回退为双边采样，不影响正确性。
@@ -291,7 +306,7 @@ class BilibiliVideoResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
         // 只有在真正添加音轨时才更新状态
         hasAudioInMasterListAdded = true
         audioRenditionIndex += 1
-        videoInfo.append(PlaybackInfo(info: info, url: url, duration: duration))
+        videoInfo.append(PlaybackInfo(info: info, url: url, duration: duration, isVideo: false))
     }
 
     private func addAudioPlayBackInfo(codec: String, bandwidth: Int, duration: Int, url: String) {
@@ -501,12 +516,20 @@ class BilibiliVideoResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
 
             """
             masterPlaylist.append(media)
-            videoInfo.append(PlaybackInfo(info: video, url: url, duration: info.dash.duration))
+            videoInfo.append(PlaybackInfo(info: video, url: url, duration: info.dash.duration, isVideo: true))
         }
 
         masterPlaylist.append("\n#EXT-X-ENDLIST\n")
 
         Logger.debug("masterPlaylist: \(masterPlaylist)")
+    }
+
+    func choosePreferredCDNForDirectPlayback() async {
+        guard effectiveTransportMode == .direct, preferredHost == nil else { return }
+        let ranking = await CDNDiagnostics.rankedHosts(urls: cdnCandidates)
+        guard !Task.isCancelled, ranking.count >= 2, let best = ranking.first else { return }
+        preferredHost = best.host
+        Logger.info("[cdn] 直连起播选择 \(best.host)")
     }
 
     func prewarmPrimaryVideoIndex() async {

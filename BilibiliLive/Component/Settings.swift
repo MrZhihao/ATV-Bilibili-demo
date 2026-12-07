@@ -19,6 +19,15 @@ enum FeedDisplayStyle: Codable, CaseIterable {
     }
 }
 
+enum VODForwardBuffer: Double, Codable, CaseIterable {
+    case seconds15 = 15
+    case seconds30 = 30
+    case seconds45 = 45
+    case seconds60 = 60
+
+    var title: String { "\(Int(rawValue)) 秒" }
+}
+
 class Defaults {
     static let shared = Defaults()
     private init() {}
@@ -60,6 +69,9 @@ enum Settings {
     @UserDefault("Settings.multiCDNEnabled", defaultValue: false)
     static var multiCDNEnabled: Bool
 
+    @UserDefaultCodable("Settings.vodForwardBuffer", defaultValue: .seconds30)
+    static var vodForwardBuffer: VODForwardBuffer
+
     @UserDefault("Settings.danmuMask", defaultValue: true)
     static var danmuMask: Bool
 
@@ -81,7 +93,7 @@ enum Settings {
     @UserDefault("DLNA.uuid", defaultValue: "")
     static var uuid: String
 
-    @UserDefault("DLNA.enable", defaultValue: true)
+    @UserDefault("DLNA.enable", defaultValue: false)
     static var enableDLNA: Bool
 
     @UserDefault("Settings.continouslyPlay", defaultValue: true)

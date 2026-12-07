@@ -6,139 +6,193 @@
 import Alamofire
 import Foundation
 
-/// 主动实测各 CDN 候选节点的吞吐。
-///
-/// 用固定大小的 Range 请求实测各 CDN 候选吞吐。
-/// 静态域名分级已不再承担选速职责（仅 PCDN 垫底），起播 sidx 也只验证连通性。
 enum CDNDiagnostics {
     struct ProbeResult {
         let url: String
         let bytes: Int
-        /// 首字节之后的传输耗时，反映纯下载速度
         let transferTime: TimeInterval
-        /// DNS + 建连 + TLS + 首字节等待，跨境链路的高 RTT 主要体现在这里
         let setupTime: TimeInterval
+        let totalBytes: Int64?
         let error: String?
 
-        var host: String {
-            URLComponents(string: url)?.host ?? "unknown"
-        }
-
-        var isPCDN: Bool {
-            BVideoUrlUtils.isPCDN(url)
-        }
+        var host: String { URLComponents(string: url)?.host ?? "unknown" }
+        var isPCDN: Bool { BVideoUrlUtils.isPCDN(url) }
 
         var mbps: Double? {
             guard error == nil, transferTime > 0, bytes > 0 else { return nil }
             return Double(bytes) * 8 / transferTime / 1_000_000
         }
-    }
 
-    /// 菜单手动测速 / 运行时切换：较大样本，结果更稳
-    private static let fullProbeBytes = 2 * 1024 * 1024
-    /// 起播择优：小样本，控制在几百毫秒级，不拖慢起播
-    private static let quickProbeBytes = 256 * 1024
-
-    private static let session: Session = {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 10
-        config.timeoutIntervalForResource = 15
-        config.headers = HTTPHeaders(["User-Agent": Keys.userAgent])
-        return Session(configuration: config)
-    }()
-
-    private static let quickSession: Session = {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 3
-        config.timeoutIntervalForResource = 4
-        config.headers = HTTPHeaders(["User-Agent": Keys.userAgent])
-        return Session(configuration: config)
-    }()
-
-    /// 逐个实测所有候选，返回原始结果供调用方自行判断（如运行时健康检测比较吞吐）。
-    /// 顺序测而非并发：并发会让候选互相抢带宽导致结果失真。
-    static func probeAll(urls: [String]) async -> [ProbeResult] {
-        await probeAll(urls: urls, bytes: fullProbeBytes, session: session)
-    }
-
-    /// 起播用轻量测速，选出实测最快的 host；候选不足或全部失败时返回 nil。
-    static func pickFastestHost(urls: [String]) async -> String? {
-        guard urls.count > 1 else {
-            return urls.first.flatMap { URLComponents(string: $0)?.host }
+        var deliveryMbps: Double? {
+            guard error == nil, transferTime + setupTime > 0, bytes > 0 else { return nil }
+            return Double(bytes) * 8 / (transferTime + setupTime) / 1_000_000
         }
-        let results = await probeAll(urls: urls, bytes: quickProbeBytes, session: quickSession)
-        let ranked = results.sorted { ($0.mbps ?? -1) > ($1.mbps ?? -1) }
-        let summary = ranked.map { r in
-            let speed = r.mbps.map { String(format: "%.1fMbps", $0) } ?? "失败"
-            return "\(r.host)=\(speed)"
-        }.joined(separator: ", ")
-        Logger.info("[cdn] 起播轻量测速 (\(quickProbeBytes / 1024)KB): \(summary)")
-        return ranked.first(where: { $0.mbps != nil })?.host
     }
 
-    /// 测速并把结果写进日志，返回适合直接显示的文本。
+    struct RankedHost: Sendable {
+        let host: String
+        let deliveryMbps: Double
+        let headSetup: TimeInterval
+        let isPCDN: Bool
+    }
+
+    private actor Rankings {
+        private struct Entry {
+            let hosts: [RankedHost]
+            let expires: TimeInterval
+        }
+
+        private var entries: [String: Entry] = [:]
+        private var inFlight: (key: String, task: Task<[RankedHost], Never>)?
+        private var lastAttempt: TimeInterval?
+        private let ttl: TimeInterval = 120
+
+        func get(urls: [String], recovery: Bool) async -> [RankedHost] {
+            let key = urls.compactMap(URLComponents.init(string:)).map {
+                "\($0.scheme ?? "")://\($0.host ?? ""):\($0.port.map(String.init) ?? "")\($0.percentEncodedPath)"
+            }.sorted().joined(separator: "\n")
+            let now = ProcessInfo.processInfo.systemUptime
+            entries = entries.filter { $0.value.expires > now }
+            if let cached = entries[key] { return cached.hosts }
+            if let inFlight {
+                guard inFlight.key == key else { return [] }
+                return await inFlight.task.value
+            }
+            // One active sweep for the app. Avoid spending bandwidth on
+            // multiple background preloads or repeated failed sweeps.
+            if let lastAttempt, now - lastAttempt < 8 { return [] }
+            lastAttempt = now
+            let task = Task { await CDNDiagnostics.measure(urls: urls, recovery: recovery) }
+            inFlight = (key, task)
+            let hosts = await task.value
+            if hosts.count >= 2 {
+                if entries.count >= 16, let earliest = entries.min(by: { $0.value.expires < $1.value.expires }) {
+                    entries.removeValue(forKey: earliest.key)
+                }
+                entries[key] = Entry(hosts: hosts, expires: ProcessInfo.processInfo.systemUptime + ttl)
+            }
+            inFlight = nil
+            return hosts
+        }
+    }
+
+    private static let cache = Rankings()
+    private static let headBytes = 256 * 1024
+    private static let bodyBytes = 1024 * 1024
+
+    private static let session: Session = makeSession(timeout: 5)
+    private static let quickSession: Session = makeSession(timeout: 1.4)
+
+    private static func makeSession(timeout: TimeInterval) -> Session {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = timeout
+        config.timeoutIntervalForResource = timeout
+        config.headers = HTTPHeaders(["User-Agent": Keys.userAgent])
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return Session(configuration: config, redirectHandler: Redirector(behavior: .doNotFollow))
+    }
+
+    private static func uniqueHTTPSURLs(_ urls: [String]) -> [String] {
+        var seen = Set<String>()
+        return urls.filter {
+            guard let parts = URLComponents(string: $0), parts.scheme == "https", let host = parts.host,
+                  parts.user == nil, parts.password == nil else { return false }
+            return seen.insert(host).inserted
+        }
+    }
+
+    static func rankedHosts(urls: [String], recovery: Bool = false) async -> [RankedHost] {
+        let candidates = Array(uniqueHTTPSURLs(urls).prefix(3))
+        guard candidates.count > 1, !Task.isCancelled else { return [] }
+        return await cache.get(urls: candidates, recovery: recovery)
+    }
+
     static func run(urls: [String], currentHost: String?) async -> String {
-        guard !urls.isEmpty else { return "无候选 CDN" }
-        let results = await probeAll(urls: urls)
-        let text = report(results, currentHost: currentHost, probeBytes: fullProbeBytes)
-        Logger.info("\n\(text)")
-        return text
+        let results = await rankedHosts(urls: urls, recovery: true)
+        guard !results.isEmpty else { return "暂无通过双区间实测的 CDN 候选" }
+        var lines = ["CDN 实测（两个非零区间，按较慢一段排序）"]
+        for (index, result) in results.enumerated() {
+            let mbps = String(format: "%.1f Mbps", result.deliveryMbps)
+            let setup = String(format: "%.0fms", result.headSetup * 1000)
+            let suffix = result.host == currentHost ? " <- 正在使用" : ""
+            lines.append("\(index + 1). \(mbps)  setup \(setup)  \(result.host)\(suffix)")
+        }
+        let summary = lines.joined(separator: "\n")
+        Logger.info("\(summary)")
+        return summary
     }
 
-    private static func probeAll(urls: [String], bytes: Int, session: Session) async -> [ProbeResult] {
-        var results = [ProbeResult]()
+    private static func measure(urls: [String], recovery: Bool) async -> [RankedHost] {
+        let deadline = ProcessInfo.processInfo.systemUptime + (recovery ? 10 : 2.8)
+        let session = recovery ? Self.session : quickSession
+        var hosts: [RankedHost] = []
         for url in urls {
-            results.append(await probe(url: url, bytes: bytes, session: session))
+            guard !Task.isCancelled, ProcessInfo.processInfo.systemUptime < deadline else { break }
+            let head = await probe(url: url, start: 0, length: headBytes, session: session)
+            guard let length = head.totalBytes, head.mbps != nil, length >= Int64(headBytes * 2),
+                  !Task.isCancelled, ProcessInfo.processInfo.systemUptime < deadline else { continue }
+            // Small file headers may be cached even when later ranges
+            // are slow. Rank by the lower of two distinct body samples.
+            let firstStart = min(Int64(4 * 1024 * 1024), max(Int64(headBytes), length / 5))
+            let secondStart = min(Int64(16 * 1024 * 1024), length / 2 + length / 20)
+            guard secondStart > firstStart else { continue }
+            let first = await probe(url: url, start: firstStart, length: min(bodyBytes, Int(secondStart - firstStart)), session: session)
+            guard let firstSpeed = first.deliveryMbps, first.totalBytes == length,
+                  !Task.isCancelled, ProcessInfo.processInfo.systemUptime < deadline else { continue }
+            let second = await probe(url: url, start: secondStart, length: bodyBytes, session: session)
+            guard let secondSpeed = second.deliveryMbps, second.totalBytes == length else { continue }
+            hosts.append(RankedHost(
+                host: head.host, deliveryMbps: min(firstSpeed, secondSpeed), headSetup: head.setupTime, isPCDN: head.isPCDN
+            ))
         }
-        return results
+        let ranked = hosts.sorted { lhs, rhs in
+            if lhs.isPCDN != rhs.isPCDN { return !lhs.isPCDN }
+            if lhs.deliveryMbps != rhs.deliveryMbps { return lhs.deliveryMbps > rhs.deliveryMbps }
+            if lhs.headSetup != rhs.headSetup { return lhs.headSetup < rhs.headSetup }
+            return lhs.host < rhs.host
+        }
+        let summary = ranked.map { "\($0.host)=\(String(format: "%.1f", $0.deliveryMbps))Mbps" }.joined(separator: ", ")
+        Logger.info("[cdn] Range 双区间测速 (\(ranked.count)/\(urls.count)): \(summary)")
+        return ranked
     }
 
-    private static func probe(url: String, bytes: Int, session: Session) async -> ProbeResult {
-        let response = await session.request(url, headers: [
-            "Range": "bytes=0-\(bytes - 1)",
-            "Referer": Keys.referer,
-        ]).serializingData().response
-
-        var setupTime: TimeInterval = 0
-        var transferTime = response.metrics?.taskInterval.duration ?? 0
-        if let metrics = response.metrics?.transactionMetrics.last,
-           let fetchStart = metrics.fetchStartDate,
-           let responseStart = metrics.responseStartDate,
-           let responseEnd = metrics.responseEndDate
-        {
-            setupTime = responseStart.timeIntervalSince(fetchStart)
-            transferTime = responseEnd.timeIntervalSince(responseStart)
+    private static func probe(url: String, start: Int64, length: Int, session: Session) async -> ProbeResult {
+        let end = start + Int64(length) - 1
+        let headers: HTTPHeaders = ["Range": "bytes=\(start)-\(end)", "Referer": Keys.referer, "Accept-Encoding": "identity"]
+        let request = session.request(url, headers: headers).onHTTPResponse(on: .global(qos: .utility)) { response, completion in
+            // Reject a CDN ignoring Range before reading the entire object.
+            completion(validRange(response, start: start, end: end) == nil ? .cancel : .allow)
         }
-
-        switch response.result {
-        case let .success(data):
-            return ProbeResult(url: url, bytes: data.count,
-                               transferTime: transferTime, setupTime: setupTime, error: nil)
-        case let .failure(error):
-            return ProbeResult(url: url, bytes: 0,
-                               transferTime: transferTime, setupTime: setupTime,
-                               error: error.localizedDescription)
+        let response = await request.serializingData(automaticallyCancelling: true).response
+        let metrics = response.metrics?.transactionMetrics.last
+        let setup: TimeInterval
+        if let fetchStart = metrics?.fetchStartDate, let arrival = metrics?.responseStartDate {
+            setup = max(0, arrival.timeIntervalSince(fetchStart))
+        } else {
+            setup = 0
         }
+        let transfer: TimeInterval
+        if let arrival = metrics?.responseStartDate, let finish = metrics?.responseEndDate {
+            transfer = finish.timeIntervalSince(arrival)
+        } else {
+            transfer = response.metrics?.taskInterval.duration ?? 0
+        }
+        guard let reply = response.response, let range = validRange(reply, start: start, end: end),
+              let data = try? response.result.get(), Int64(data.count) == range.range.length,
+              transfer > 0 else {
+            return ProbeResult(url: url, bytes: 0, transferTime: transfer, setupTime: setup,
+                               totalBytes: nil, error: "Range 请求失败 (HTTP \(response.response?.statusCode ?? 0))")
+        }
+        return ProbeResult(url: url, bytes: data.count, transferTime: transfer, setupTime: setup,
+                           totalBytes: range.total, error: nil)
     }
 
-    private static func report(_ results: [ProbeResult], currentHost: String?, probeBytes: Int) -> String {
-        let ranked = results.sorted { ($0.mbps ?? -1) > ($1.mbps ?? -1) }
-        var lines = ["CDN 实测 (\(probeBytes / 1024)KB/节点, 按实测速度排序)"]
-        for (index, result) in ranked.enumerated() {
-            let speed = result.mbps.map { String(format: "%.1f Mbps", $0) } ?? "失败"
-            let setup = String(format: "%.0fms", result.setupTime * 1000)
-            var line = "\(index + 1). \(speed)  setup \(setup)  \(result.host)"
-            if result.isPCDN {
-                line += "  PCDN"
-            }
-            if result.host == currentHost {
-                line += "  <- 正在使用"
-            }
-            if let error = result.error {
-                line += "  (\(error))"
-            }
-            lines.append(line)
-        }
-        return lines.joined(separator: "\n")
+    private static func validRange(_ response: HTTPURLResponse, start: Int64, end: Int64) -> (range: MediaByteRange, total: Int64)? {
+        guard response.statusCode == 206,
+              let header = response.value(forHTTPHeaderField: "Content-Range"),
+              let parsed = MediaRangeParsing.parseContentRange(header),
+              let total = parsed.total, total > start,
+              parsed.range.start == start, parsed.range.end == min(end, total - 1) else { return nil }
+        return (parsed.range, total)
     }
 }
